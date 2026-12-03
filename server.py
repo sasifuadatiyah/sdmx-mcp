@@ -598,14 +598,130 @@ async def _get_same_origin(url: str, *, headers: dict[str, str] | None = None) -
             await client.aclose()
 
 
+_BILINGUAL_ACCEPT_LANGUAGE = "en,ar"
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_UNICODE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_ACCEPT_LANGUAGE_PROBED_ORIGINS: set[tuple[str, str, int | None]] = set()
+_OMIT_ACCEPT_LANGUAGE_ORIGINS: set[tuple[str, str, int | None]] = set()
+_STRUCTURE_LIST_KEYS = (
+    "dataflows",
+    "codelists",
+    "conceptSchemes",
+    "dataStructures",
+    "agencySchemes",
+    "categorySchemes",
+    "categorisations",
+    "hierarchicalCodelists",
+)
+
+
+def _normalize_multilingual(text: str) -> str:
+    """Normalize Arabic variants & diacritics while preserving Unicode scripts."""
+    cleaned = _ARABIC_DIACRITICS_RE.sub("", (text or "").lower())
+    return (
+        cleaned.replace("أ", "ا")
+        .replace("إ", "ا")
+        .replace("آ", "ا")
+        .replace("ٱ", "ا")
+        .replace("ة", "ه")
+        .replace("ى", "ي")
+    )
+
+
+def _payload_has_arabic(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        names = obj.get("names")
+        if isinstance(names, dict) and any(
+            isinstance(k, str) and k.lower().startswith("ar") and isinstance(v, str) and v.strip()
+            for k, v in names.items()
+        ):
+            return True
+        return any(_payload_has_arabic(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_payload_has_arabic(item) for item in obj)
+    return False
+
+
+def _has_structure_items(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return False
+    return any(isinstance(data.get(k), list) and len(data[k]) > 0 for k in _STRUCTURE_LIST_KEYS)
+
+
+def _merge_multilingual_labels(obj: Any) -> Any:
+    """Combine multi-locale `names`/`descriptions` dicts into `name`/`description` so all
+    downstream search, display, and code-resolution tools work in both English and Arabic.
+    """
+    if isinstance(obj, list):
+        for item in obj:
+            _merge_multilingual_labels(item)
+        return obj
+    if not isinstance(obj, dict):
+        return obj
+
+    for plural, singular in (("names", "name"), ("descriptions", "description")):
+        loc_map = obj.get(plural)
+        if isinstance(loc_map, dict) and len(loc_map) > 1:
+            ordered: list[str] = []
+            for pref in ("en", "ar"):
+                val = loc_map.get(pref)
+                if isinstance(val, str) and val.strip() and val.strip() not in ordered:
+                    ordered.append(val.strip())
+            for val in loc_map.values():
+                if isinstance(val, str) and val.strip() and val.strip() not in ordered:
+                    ordered.append(val.strip())
+            if ordered:
+                obj[singular] = " / ".join(ordered)
+
+    for v in obj.values():
+        if isinstance(v, (dict, list)):
+            _merge_multilingual_labels(v)
+    return obj
+
+
 async def _get_json(url: str, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
     logger.debug("GET JSON %s", url)
-    request_headers = {"Accept": STRUCTURE_JSON_ACCEPT}
+    origin = _origin(httpx.URL(url))
+    caller_set_lang = bool(headers and any(k.lower() == "accept-language" for k in headers))
+
+    request_headers: dict[str, str] = {"Accept": STRUCTURE_JSON_ACCEPT}
+    if not caller_set_lang and origin not in _OMIT_ACCEPT_LANGUAGE_ORIGINS:
+        request_headers["Accept-Language"] = _BILINGUAL_ACCEPT_LANGUAGE
     if headers:
         request_headers.update(headers)
+
     r = await _get_same_origin(url, headers=request_headers)
     r.raise_for_status()
-    return r.json()
+    payload = r.json()
+
+    # Fusion Registry (e.g. GCC-Stat) filters to only the first Accept-Language tag and
+    # returns all locales when Accept-Language is omitted. Never send Accept-Language: *
+    # because .Stat Suite NSI WS returns HTTP 500 on '*'.
+    if (
+        not caller_set_lang
+        and origin not in _ACCEPT_LANGUAGE_PROBED_ORIGINS
+        and origin not in _OMIT_ACCEPT_LANGUAGE_ORIGINS
+        and _has_structure_items(payload)
+        and not _payload_has_arabic(payload)
+    ):
+        _ACCEPT_LANGUAGE_PROBED_ORIGINS.add(origin)
+        try:
+            omitted_headers = {"Accept": STRUCTURE_JSON_ACCEPT}
+            if headers:
+                omitted_headers.update(headers)
+            r_omitted = await _get_same_origin(url, headers=omitted_headers)
+            r_omitted.raise_for_status()
+            omitted_payload = r_omitted.json()
+            if _payload_has_arabic(omitted_payload):
+                _OMIT_ACCEPT_LANGUAGE_ORIGINS.add(origin)
+                payload = omitted_payload
+        except Exception:
+            pass
+
+    return _merge_multilingual_labels(payload)
 
 
 # Transport failures that mean "the request never completed", mapped onto the
@@ -1141,20 +1257,25 @@ def _expand_token_spellings(tokens: list[str]) -> list[str]:
 
 
 def _query_tokens(query: str) -> list[str]:
-    tokens = re.findall(r"[a-z0-9]+", (query or "").lower())
+    normalized = _normalize_multilingual(query)
+    tokens = _UNICODE_WORD_RE.findall(normalized)
     stopwords = _discovery_policy_config().query_stopwords
-    filtered = [token for token in tokens if len(token) >= 3 and token not in stopwords]
+    filtered = [
+        token
+        for token in tokens
+        if (len(token) >= 2 if not token.isascii() else len(token) >= 3) and token not in stopwords
+    ]
     return _expand_token_spellings(filtered)
 
 
 def _match_score(text: str, query: str) -> int:
-    q = (query or "").strip().lower()
+    q = _normalize_multilingual(query).strip()
     if not q:
         return 0
     tokens = _query_tokens(q)
     if not tokens:
         return 0
-    raw_text_tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+    raw_text_tokens = _UNICODE_WORD_RE.findall(_normalize_multilingual(text))
     text_tokens = set(_expand_token_spellings(raw_text_tokens))
     score = sum(1 for token in tokens if token in text_tokens)
     normalized_query = " ".join(tokens)
@@ -1162,7 +1283,7 @@ def _match_score(text: str, query: str) -> int:
     # Try the query as-typed, plus each pairwise spelling substitution, so a
     # phrase like "practicing open defecation" still matches a corpus phrase
     # "practising open defecation".
-    query_variants = {normalized_query}
+    query_variants = {normalized_query, q}
     for token in set(tokens):
         alt = _SPELLING_EQUIVALENTS.get(token)
         if alt and alt != token:
@@ -2973,21 +3094,28 @@ def _canonical_code_id(codes: list[dict[str, Any]], token: str) -> str | None:
 
 
 def _matching_code_label(codes: list[dict[str, Any]], token: str) -> tuple[str, str] | None:
-    wanted = token.strip().lower()
+    wanted = _normalize_multilingual(token).strip()
     if not wanted:
         return None
-    normalized_wanted = " ".join(re.findall(r"[a-z0-9]+", wanted))
+    normalized_wanted = " ".join(_UNICODE_WORD_RE.findall(wanted))
     phrase_matches: list[tuple[str, str]] = []
     for code in codes:
         code_id = code.get("id") or code.get("ID")
         if not isinstance(code_id, str):
             continue
         name = _coerce_text(code.get("name")) or _coerce_text(code.get("names"))
-        if name and name.strip().lower() == wanted:
+        norm_name_full = _normalize_multilingual(name).strip()
+        if norm_name_full == wanted:
             return code_id, name
-        normalized_name = " ".join(re.findall(r"[a-z0-9]+", name.lower()))
-        if normalized_wanted and normalized_name.startswith(normalized_wanted):
-            phrase_matches.append((code_id, name))
+        # Check each slash-separated bilingual label cleanly (e.g. "United Arab Emirates / الإمارات العربية المتحدة")
+        parts = [p.strip() for p in norm_name_full.split("/") if p.strip()]
+        if wanted in parts:
+            return code_id, name
+        for part in parts:
+            norm_part = " ".join(_UNICODE_WORD_RE.findall(part))
+            if normalized_wanted and norm_part.startswith(normalized_wanted):
+                phrase_matches.append((code_id, name))
+                break
     if phrase_matches:
         return phrase_matches[0]
     return None
